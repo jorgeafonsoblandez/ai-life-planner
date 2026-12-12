@@ -1,3 +1,4 @@
 ﻿memory.json
 config.json
 .env
+config_*.json
