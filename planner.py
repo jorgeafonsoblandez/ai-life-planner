@@ -32,10 +32,10 @@ MEMORY_DAYS = 60  # forget seen posts after this many days
 TELEGRAM_LIMIT = 4096  # Telegram's hard cap on one message
 MAX_RETRIES = 5
 RETRY_DELAY = 60  # seconds between Gemini retries
-# Reddit blocks many non-browser agents, so keep a browser one (as v1 did).
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-)
+# Reddit's API rules ask for "<platform>:<app id>:<version> (by /u/<user>)".
+USER_AGENT = "python:ai-life-planner:v2.1 (personal weekend planner)"
+REDDIT_TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
+REDDIT_API = "https://oauth.reddit.com"
 
 
 # ---------------------------------------------------------------- plan schema
@@ -130,18 +130,45 @@ def fetch_weather(lat: float, lon: float) -> dict | None:
         return None
 
 
-def fetch_reddit(subreddits: list[str], memory: dict, today: date | None = None) -> list[dict]:
+def reddit_user_agent() -> str:
+    username = os.getenv("REDDIT_USERNAME")
+    return f"python:ai-life-planner:v2.1 (by /u/{username})" if username else USER_AGENT
+
+
+def get_reddit_token(client_id: str, client_secret: str) -> str | None:
+    """App-only OAuth token (client credentials): no Reddit login needed.
+
+    Reddit no longer serves anonymous requests (JSON gets 403, RSS gets 429
+    with a zero quota), so the API needs a token from a free "script" app.
+    """
+    try:
+        response = requests.post(
+            REDDIT_TOKEN_URL,
+            auth=(client_id, client_secret),
+            data={"grant_type": "client_credentials"},
+            headers={"User-Agent": reddit_user_agent()},
+            timeout=10,
+        )
+        response.raise_for_status()
+        return response.json()["access_token"]
+    except (requests.RequestException, ValueError, KeyError) as e:
+        print(f"⚠️ Reddit login failed, skipping community posts: {e}")
+        return None
+
+
+def fetch_reddit(subreddits: list[str], memory: dict, token: str, today: date | None = None) -> list[dict]:
     """Top posts of the week that we have not sent before."""
     print("📱 Fetching community posts...")
     stamp = (today or date.today()).isoformat()
     seen = memory["seen_reddit_posts"]
+    headers = {"Authorization": f"bearer {token}", "User-Agent": reddit_user_agent()}
     new_posts = []
     for sub in subreddits:
         try:
             response = requests.get(
-                f"https://www.reddit.com/r/{sub}/top.json",
-                params={"t": "week", "limit": 15},
-                headers={"User-Agent": USER_AGENT},
+                f"{REDDIT_API}/r/{sub}/top",
+                params={"t": "week", "limit": 15, "raw_json": 1},
+                headers=headers,
                 timeout=10,
             )
             response.raise_for_status()
@@ -164,6 +191,18 @@ def fetch_reddit(subreddits: list[str], memory: dict, today: date | None = None)
                 }
             )
     return new_posts
+
+
+def fetch_community_posts(subreddits: list[str], memory: dict) -> list[dict]:
+    """Reddit posts when REDDIT_CLIENT_ID/SECRET are set, otherwise none."""
+    if not subreddits:
+        return []
+    client_id, client_secret = os.getenv("REDDIT_CLIENT_ID"), os.getenv("REDDIT_CLIENT_SECRET")
+    if not client_id or not client_secret:
+        print("ℹ️ No REDDIT_CLIENT_ID/REDDIT_CLIENT_SECRET: skipping community posts.")
+        return []
+    token = get_reddit_token(client_id, client_secret)
+    return fetch_reddit(subreddits, memory, token) if token else []
 
 
 # ---------------------------------------------------------------- AI
@@ -321,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     memory = prune_memory(load_memory())
     coords = config["user"]["coordinates"]
     weather = fetch_weather(coords["lat"], coords["lon"])
-    posts = fetch_reddit(config.get("data_sources", {}).get("subreddits", []), memory)
+    posts = fetch_community_posts(config.get("data_sources", {}).get("subreddits", []), memory)
 
     model = os.getenv("GEMINI_MODEL") or config.get("preferences", {}).get("model") or DEFAULT_MODEL
     plan = generate_plan(build_prompt(config, weather, posts), model, api_key)

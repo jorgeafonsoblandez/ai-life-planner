@@ -60,16 +60,65 @@ def test_fetch_reddit_skips_seen_and_survives_errors(monkeypatch):
             ]
         }
     }
-    calls = iter([response(payload=listing), response(status=429)])
-    monkeypatch.setattr(planner.requests, "get", lambda *a, **k: next(calls))
+    calls = []
+    replies = iter([response(payload=listing), response(status=429)])
+
+    def fake_get(url, **kwargs):
+        calls.append((url, kwargs["headers"]))
+        return next(replies)
+
+    monkeypatch.setattr(planner.requests, "get", fake_get)
     memory = {"seen_reddit_posts": {"seen": "2026-12-01"}}
 
-    posts = planner.fetch_reddit(["auckland", "blocked"], memory, today=date(2026, 12, 14))
+    posts = planner.fetch_reddit(["auckland", "blocked"], memory, token="tok", today=date(2026, 12, 14))
 
     assert [p["title"] for p in posts] == ["New"]
     assert len(posts[0]["text"]) == 500
     assert posts[0]["url"] == "https://reddit.com/r/x/2"
     assert memory["seen_reddit_posts"]["fresh"] == "2026-12-14"
+    assert calls[0][0] == "https://oauth.reddit.com/r/auckland/top"
+    assert calls[0][1]["Authorization"] == "bearer tok"
+
+
+def test_get_reddit_token_uses_client_credentials(monkeypatch):
+    seen = {}
+
+    def fake_post(url, auth, data, headers, timeout):
+        seen.update(url=url, auth=auth, data=data)
+        return response(payload={"access_token": "abc", "token_type": "bearer"})
+
+    monkeypatch.setattr(planner.requests, "post", fake_post)
+    assert planner.get_reddit_token("id", "secret") == "abc"
+    assert seen == {
+        "url": planner.REDDIT_TOKEN_URL,
+        "auth": ("id", "secret"),
+        "data": {"grant_type": "client_credentials"},
+    }
+
+
+def test_get_reddit_token_failure_returns_none(monkeypatch):
+    monkeypatch.setattr(planner.requests, "post", lambda *a, **k: response(status=401))
+    assert planner.get_reddit_token("id", "bad") is None
+
+
+def test_community_posts_skipped_without_credentials(monkeypatch):
+    monkeypatch.delenv("REDDIT_CLIENT_ID", raising=False)
+    monkeypatch.delenv("REDDIT_CLIENT_SECRET", raising=False)
+    monkeypatch.setattr(planner.requests, "post", lambda *a, **k: pytest.fail("network call"))
+    assert planner.fetch_community_posts(["auckland"], {"seen_reddit_posts": {}}) == []
+
+
+def test_community_posts_with_credentials(monkeypatch):
+    monkeypatch.setenv("REDDIT_CLIENT_ID", "id")
+    monkeypatch.setenv("REDDIT_CLIENT_SECRET", "secret")
+    monkeypatch.setattr(planner, "get_reddit_token", lambda cid, secret: "tok")
+    monkeypatch.setattr(planner, "fetch_reddit", lambda subs, memory, token: [{"title": token}])
+    assert planner.fetch_community_posts(["auckland"], {"seen_reddit_posts": {}}) == [{"title": "tok"}]
+
+
+def test_user_agent_names_reddit_user(monkeypatch):
+    monkeypatch.setenv("REDDIT_USERNAME", "someone")
+    assert planner.reddit_user_agent() == "python:ai-life-planner:v2.1 (by /u/someone)"
 
 
 # ---- rendering
