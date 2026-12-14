@@ -1,4 +1,7 @@
-﻿memory.json
+memory.json
 config.json
 .env
 config_*.json
+__pycache__/
+.pytest_cache/
+.ruff_cache/

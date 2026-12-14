@@ -1,209 +1,348 @@
-import os
-import sys
-import json
-import requests
-import time
-from datetime import datetime
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
+"""AI Life Planner.
 
-# Load environment variables
-load_dotenv()
+Wakes up on a schedule, reads your life profile (config.json), pulls the local
+weather and fresh community posts, asks Gemini for a weekend plan and sends it
+to Telegram.
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-
-MEMORY_FILE = "memory.json"
-
-def load_config():
-    """Loads the user's JSON configuration."""
-    if os.path.exists("config.json"):
-        with open("config.json", "r", encoding="utf-8") as f:
-            return json.load(f)
-    elif os.path.exists("config.example.json"):
-        print("⚠️ config.json not found! Falling back to config.example.json...")
-        with open("config.example.json", "r", encoding="utf-8") as f:
-            return json.load(f)
-    else:
-        print("❌ No configuration files found!")
-        sys.exit(1)
-
-def load_memory():
-    """Loads the memory state to prevent duplicate alerts."""
-    if os.path.exists(MEMORY_FILE):
-        with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {"seen_reddit_posts": []}
-
-def save_memory(memory):
-    """Saves the memory state."""
-    with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(memory, f, indent=2)
-
-def fetch_weather(lat, lon):
-    """Fetches a 7-day weather forecast from Open-Meteo (Free, no API key)."""
-    print("🌤️ Fetching weather data...")
-    url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&daily=weathercode,temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=auto"
-    try:
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-        return response.json()
-    except Exception as e:
-        print(f"⚠️ Failed to fetch weather: {e}")
-        return None
-
-def fetch_reddit(subreddits, memory):
-    """Fetches top posts from local subreddits and filters out ones we've already seen."""
-    print("📱 Fetching local community data...")
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
-    
-    new_posts = []
-    seen_posts = set(memory.get("seen_reddit_posts", []))
-    
-    for sub in subreddits:
-        url = f"https://www.reddit.com/r/{sub}/top.json?t=week&limit=15"
-        try:
-            response = requests.get(url, headers=headers, timeout=10)
-            if response.status_code == 200:
-                data = response.json()
-                for child in data.get("data", {}).get("children", []):
-                    post = child["data"]
-                    post_id = post["id"]
-                    
-                    if post_id not in seen_posts:
-                        new_posts.append({
-                            "title": post["title"],
-                            "text": post.get("selftext", "")[:500], # Keep it concise
-                            "score": post["score"],
-                            "url": f"https://reddit.com{post['permalink']}"
-                        })
-                        seen_posts.add(post_id)
-        except Exception as e:
-            print(f"⚠️ Failed to fetch r/{sub}: {e}")
-            
-    memory["seen_reddit_posts"] = list(seen_posts)
-    return new_posts
-
-def send_telegram(message):
-    """Sends the finalized plan to the user via Telegram."""
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("⚠️ Telegram credentials missing. Printing output to console:\n")
-        print(message)
-        return
-
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-        "parse_mode": "HTML"
-    }
-    response = requests.post(url, json=payload)
-    
-    if response.status_code == 400 and "parse entities" in response.text:
-        print("⚠️ AI generated broken HTML tags. Retrying in plain text...")
-        payload.pop("parse_mode")
-        response = requests.post(url, json=payload)
-        
-    if response.status_code != 200:
-        print(f"❌ Failed to send Telegram message: {response.text}")
-        return False
-    else:
-        print("📨 Plan successfully sent to Telegram!")
-        return True
-
-def generate_plan(config, weather, reddit_posts):
-    """Uses Gemini to synthesize the data into a personalized plan."""
-    if not GEMINI_API_KEY:
-        print("❌ GEMINI_API_KEY is missing!")
-        sys.exit(1)
-        
-    print("🧠 Synthesizing Life Plan with AI...")
-    
-    # 1. Build the Time Context
-    now = datetime.now()
-    date_context = f"Today is {now.strftime('%A, %B %d, %Y')}."
-    
-    # 2. Build the Prompt
-    prompt = f"""
-{date_context}
-
-You are an elite, highly personalized AI Life Planner for {config['user']['name']}.
-Your job is to act as their proactive assistant, looking at their schedule, their constraints, the weather, and what is happening locally, and providing them with an actionable plan.
-
-=== USER PROFILE ===
-Location: {config.get('user', {}).get('location', 'Unknown')}
-Free Days: {', '.join(config.get('schedule', {}).get('free_days', []))}
-Hobbies: {', '.join(config.get('interests', {}).get('outdoors', []) + config.get('interests', {}).get('social', []))}
-Quests/Goals: {', '.join(config.get('quests', []))}
-Logistics/Constraints: {json.dumps(config.get('logistics', {}))}
-
-=== WEATHER FORECAST ===
-{json.dumps(weather['daily'] if weather else 'Weather data unavailable.')}
-
-=== NEW COMMUNITY KNOWLEDGE (Events/Deals/News) ===
-{json.dumps(reddit_posts) if reddit_posts else 'No new local updates today.'}
-
-=== INSTRUCTIONS ===
-1. Analyze the weather for their free days. If it's sunny, suggest an outdoor hobby. If raining, suggest indoor. Mention transportation constraints!
-2. For their 'Quests', do NOT just repeat the goals back to them. Suggest highly specific, actionable steps, real websites, actual companies, or creative strategies they can use this weekend to achieve them.
-3. Review the Community Knowledge. If there are any posts relevant to their 'Quests' or 'Hobbies', alert them!
-4. If the 'NEW COMMUNITY KNOWLEDGE' data is NOT empty, include a 'News Digest' section highlighting 2-3 SPECIFIC, real posts. If the data is empty, completely omit the News Digest section (do not even mention it).
-5. IMPORTANT: Telegram's HTML parser is incredibly strict. ONLY use <b> and <i> tags. Do NOT use <ul>, <li>, <br>, <p>, or headers. Use standard text bullets (-) for lists. CRITICAL: Do NOT use the `<` or `>` math symbols anywhere in your text (e.g., write 'under $100' instead of '<$100'), as it crashes the HTML parser.
-6. LENGTH: {config.get('preferences', {}).get('message_length', 'Keep the total message under 3000 characters.')}
-7. Adopt this exact persona/tone: "{config.get('preferences', {}).get('tone', 'Friendly and concise.')}"
-8. Do NOT ask follow-up questions or say things like "Let me know if you need help". This is a one-way notification and the user cannot reply to you. End the message definitively.
-9. Write the response in this language: "{config.get('preferences', {}).get('language', 'English')}"
+Gemini returns structured JSON (see ``Plan``) and this script renders the
+Telegram HTML itself, so every value is escaped and the message can never
+contain a tag Telegram rejects.
 """
 
-    max_retries = 5
-    for attempt in range(max_retries):
-        try:
-            client = genai.Client(api_key=GEMINI_API_KEY)
-            response = client.models.generate_content(
-                model='gemini-3.6-flash',
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=0.7
-                )
-            )
-            return response.text
-        except Exception as e:
-            print(f"⚠️ AI Generation attempt {attempt + 1} failed: {e}")
-            if attempt < max_retries - 1:
-                print("⏳ Waiting 60 seconds before retrying due to high demand...")
-                time.sleep(60)
-            else:
-                print("❌ Max retries reached. AI is currently unavailable.")
-                return None
+from __future__ import annotations
 
-def main():
-    print("🚀 Starting AI Life Planner...")
-    
-    config = load_config()
-    memory = load_memory()
-    
-    # Gather Context
-    weather = fetch_weather(config["user"]["coordinates"]["lat"], config["user"]["coordinates"]["lon"])
-    reddit_posts = fetch_reddit(config["data_sources"]["subreddits"], memory)
-    
-    # Synthesize
-    plan_html = generate_plan(config, weather, reddit_posts)
-    
-    if plan_html:
-        # Deliver
-        success = send_telegram(plan_html)
-        # Only save memory if generation AND delivery were successful 
-        if success:
-            save_memory(memory)
-            print("✅ Planner run complete!")
+import argparse
+import html
+import json
+import os
+import sys
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import requests
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+load_dotenv()
+
+DEFAULT_MODEL = "gemini-3.6-flash"
+MEMORY_FILE = Path("memory.json")
+MEMORY_DAYS = 60  # forget seen posts after this many days
+TELEGRAM_LIMIT = 4096  # Telegram's hard cap on one message
+MAX_RETRIES = 5
+RETRY_DELAY = 60  # seconds between Gemini retries
+# Reddit blocks many non-browser agents, so keep a browser one (as v1 did).
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+
+# ---------------------------------------------------------------- plan schema
+
+
+class DayPlan(BaseModel):
+    day: str = Field(description="Day name, e.g. 'Saturday'.")
+    weather: str = Field(description="Short weather summary for that day.")
+    suggestion: str = Field(description="One concrete activity that fits the weather and logistics.")
+
+
+class QuestAdvice(BaseModel):
+    quest: str = Field(description="The user's quest, shortened.")
+    steps: list[str] = Field(description="Specific actions for this weekend: real sites, companies, tactics.")
+
+
+class NewsItem(BaseModel):
+    title: str
+    why: str = Field(description="One line on why it matters to this user.")
+    url: str
+
+
+class Plan(BaseModel):
+    headline: str = Field(description="One-line opener for the message.")
+    days: list[DayPlan]
+    quests: list[QuestAdvice]
+    news: list[NewsItem] = Field(description="Empty when there is no new community data.")
+    sign_off: str = Field(description="Closing line. No questions, no offers of help.")
+
+
+# ---------------------------------------------------------------- config & memory
+
+
+def load_config(path: Path | None = None) -> dict:
+    """Load the life profile, falling back to the example config."""
+    candidates = [path] if path else [Path("config.json"), Path("config.example.json")]
+    for candidate in candidates:
+        if candidate.exists():
+            if candidate.name == "config.example.json" and not path:
+                print("⚠️ config.json not found, using config.example.json")
+            return json.loads(candidate.read_text(encoding="utf-8"))
+    sys.exit(f"❌ Config not found: {', '.join(str(c) for c in candidates)}")
+
+
+def load_memory(path: Path = MEMORY_FILE, today: date | None = None) -> dict:
+    """Load seen posts as {post_id: iso_date}, migrating the old list format."""
+    today = today or date.today()
+    if not path.exists():
+        return {"seen_reddit_posts": {}}
+    memory = json.loads(path.read_text(encoding="utf-8"))
+    seen = memory.get("seen_reddit_posts", {})
+    if isinstance(seen, list):  # v1 stored a bare list of ids
+        seen = {post_id: today.isoformat() for post_id in seen}
+    memory["seen_reddit_posts"] = seen
+    return memory
+
+
+def prune_memory(memory: dict, today: date | None = None, days: int = MEMORY_DAYS) -> dict:
+    """Drop posts seen more than ``days`` ago so memory.json stays small."""
+    cutoff = ((today or date.today()) - timedelta(days=days)).isoformat()
+    memory["seen_reddit_posts"] = {
+        post_id: seen for post_id, seen in memory["seen_reddit_posts"].items() if seen >= cutoff
+    }
+    return memory
+
+
+def save_memory(memory: dict, path: Path = MEMORY_FILE) -> None:
+    path.write_text(json.dumps(memory, indent=2), encoding="utf-8")
+
+
+# ---------------------------------------------------------------- data sources
+
+
+def fetch_weather(lat: float, lon: float) -> dict | None:
+    """7-day forecast from Open-Meteo (free, no key)."""
+    print("🌤️ Fetching weather...")
+    try:
+        response = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "daily": "weathercode,temperature_2m_max,temperature_2m_min,precipitation_sum",
+                "timezone": "auto",
+            },
+            timeout=10,
+        )
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as e:
+        print(f"⚠️ Weather failed: {e}")
+        return None
+
+
+def fetch_reddit(subreddits: list[str], memory: dict, today: date | None = None) -> list[dict]:
+    """Top posts of the week that we have not sent before."""
+    print("📱 Fetching community posts...")
+    stamp = (today or date.today()).isoformat()
+    seen = memory["seen_reddit_posts"]
+    new_posts = []
+    for sub in subreddits:
+        try:
+            response = requests.get(
+                f"https://www.reddit.com/r/{sub}/top.json",
+                params={"t": "week", "limit": 15},
+                headers={"User-Agent": USER_AGENT},
+                timeout=10,
+            )
+            response.raise_for_status()
+            children = response.json().get("data", {}).get("children", [])
+        except (requests.RequestException, ValueError) as e:
+            print(f"⚠️ r/{sub} failed: {e}")
+            continue
+        for child in children:
+            post = child["data"]
+            if post["id"] in seen:
+                continue
+            seen[post["id"]] = stamp
+            new_posts.append(
+                {
+                    "subreddit": sub,
+                    "title": post["title"],
+                    "text": post.get("selftext", "")[:500],
+                    "score": post["score"],
+                    "url": f"https://reddit.com{post['permalink']}",
+                }
+            )
+    return new_posts
+
+
+# ---------------------------------------------------------------- AI
+
+
+def build_prompt(config: dict, weather: dict | None, posts: list[dict], now: datetime | None = None) -> str:
+    now = now or datetime.now()
+    user = config.get("user", {})
+    interests = config.get("interests", {})
+    prefs = config.get("preferences", {})
+    hobbies = interests.get("outdoors", []) + interests.get("social", [])
+    return f"""Today is {now:%A, %B %d, %Y}.
+
+You are a proactive personal life planner for {user.get("name", "the user")}.
+Look at their schedule, constraints, the weather and local news, and give them an actionable plan.
+
+=== USER PROFILE ===
+Location: {user.get("location", "Unknown")}
+Free days: {", ".join(config.get("schedule", {}).get("free_days", []))}
+Hobbies: {", ".join(hobbies)}
+Quests: {"; ".join(config.get("quests", []))}
+Logistics: {json.dumps(config.get("logistics", {}))}
+
+=== WEATHER (daily) ===
+{json.dumps(weather["daily"]) if weather else "Unavailable."}
+
+=== NEW COMMUNITY POSTS ===
+{json.dumps(posts) if posts else "None."}
+
+=== RULES ===
+1. One entry in "days" per free day. Sunny: outdoor hobby. Rain: indoor. Respect transport and budget.
+2. For each quest, give specific steps for this weekend: real websites, companies, tactics. Never repeat the goal back.
+3. "news": 2-3 posts relevant to their quests or hobbies, with the post URL exactly as given.
+   Empty list if there are no posts.
+4. Length: {prefs.get("message_length", "Keep it short.")}
+5. Tone: {prefs.get("tone", "Friendly and concise.")}
+6. Language: {prefs.get("language", "English")}
+7. This is a one-way notification. No questions, no "let me know".
+8. Plain text in every field. No HTML or Markdown.
+"""
+
+
+def generate_plan(prompt: str, model: str, api_key: str, sleep=time.sleep) -> Plan | None:
+    """Ask Gemini for a ``Plan``. Retries on errors (e.g. 503 under load)."""
+    from google import genai
+    from google.genai import types
+
+    print(f"🧠 Asking {model}...")
+    client = genai.Client(api_key=api_key)
+    config = types.GenerateContentConfig(
+        temperature=0.7,
+        response_mime_type="application/json",
+        response_schema=Plan,
+    )
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            response = client.models.generate_content(model=model, contents=prompt, config=config)
+            if isinstance(response.parsed, Plan):
+                return response.parsed
+            return Plan.model_validate_json(response.text)
+        except Exception as e:  # SDK raises several error types; all are retryable here
+            print(f"⚠️ Attempt {attempt}/{MAX_RETRIES} failed: {e}")
+            if attempt < MAX_RETRIES:
+                sleep(RETRY_DELAY)
+    print("❌ Gemini unavailable after all retries.")
+    return None
+
+
+# ---------------------------------------------------------------- rendering & delivery
+
+
+def _safe_url(url: str) -> str | None:
+    return url if url.startswith(("https://", "http://")) else None
+
+
+def render_plan(plan: Plan) -> str:
+    """Telegram HTML: only <b>, <i> and <a>, every value escaped."""
+    e = html.escape
+    parts = [f"<b>{e(plan.headline)}</b>"]
+    if plan.days:
+        lines = ["<b>🗓️ Weekend</b>"]
+        for d in plan.days:
+            lines.append(f"- <b>{e(d.day)}</b> <i>({e(d.weather)})</i>: {e(d.suggestion)}")
+        parts.append("\n".join(lines))
+    for q in plan.quests:
+        lines = [f"<b>🎯 {e(q.quest)}</b>"] + [f"- {e(step)}" for step in q.steps]
+        parts.append("\n".join(lines))
+    if plan.news:
+        lines = ["<b>📰 News</b>"]
+        for n in plan.news:
+            url = _safe_url(n.url)
+            title = f'<a href="{e(url)}">{e(n.title)}</a>' if url else e(n.title)
+            lines.append(f"- {title}: {e(n.why)}")
+        parts.append("\n".join(lines))
+    parts.append(f"<i>{e(plan.sign_off)}</i>")
+    return "\n\n".join(parts)
+
+
+def split_message(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
+    """Split into chunks under ``limit``, breaking between lines where possible."""
+    chunks, current = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:  # a single huge line: hard cut
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            chunks.append(current)
+            current = line
         else:
-            print("⚠️ Memory not saved due to delivery failure.")
-            sys.exit(1)
-    else:
-        print("❌ Could not generate plan. Exiting.")
-        sys.exit(1)
+            current = candidate
+    chunks.append(current)
+    return [c.strip("\n") for c in chunks if c.strip()]
+
+
+def send_telegram(message: str, token: str, chat_id: str) -> bool:
+    """Send the message, split to fit Telegram's limit."""
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    for chunk in split_message(message):
+        payload = {"chat_id": chat_id, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True}
+        response = requests.post(url, json=payload, timeout=15)
+        if response.status_code == 400 and "parse entities" in response.text:
+            payload.pop("parse_mode")  # cut mid-tag: send that chunk as plain text
+            response = requests.post(url, json=payload, timeout=15)
+        if response.status_code != 200:
+            print(f"❌ Telegram failed: {response.text}")
+            return False
+    print("📨 Plan sent to Telegram.")
+    return True
+
+
+# ---------------------------------------------------------------- main
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Build a weekend plan and send it to Telegram.")
+    parser.add_argument("--config", type=Path, help="Path to a config file (default: config.json).")
+    parser.add_argument("--dry-run", action="store_true", help="Print the plan; do not send it or save memory.")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    print("🚀 Starting AI Life Planner...")
+
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        print("❌ GEMINI_API_KEY is missing.")
+        return 1
+
+    config = load_config(args.config)
+    memory = prune_memory(load_memory())
+    coords = config["user"]["coordinates"]
+    weather = fetch_weather(coords["lat"], coords["lon"])
+    posts = fetch_reddit(config.get("data_sources", {}).get("subreddits", []), memory)
+
+    model = os.getenv("GEMINI_MODEL") or config.get("preferences", {}).get("model") or DEFAULT_MODEL
+    plan = generate_plan(build_prompt(config, weather, posts), model, api_key)
+    if not plan:
+        return 1
+    message = render_plan(plan)
+
+    token, chat_id = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    if args.dry_run or not token or not chat_id:
+        if not args.dry_run:
+            print("⚠️ Telegram credentials missing, printing instead (memory not saved).")
+        print("\n" + message)
+        return 0
+
+    if not send_telegram(message, token, chat_id):
+        print("⚠️ Memory not saved because delivery failed.")
+        return 1
+    save_memory(memory)  # only after a successful send, so nothing is lost
+    print("✅ Done.")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
