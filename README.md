@@ -1,51 +1,84 @@
 # 🧠 AI Life Planner
 
-Your own personal, proactive AI life planner. 
-Instead of waiting for you to ask it questions, this Planner wakes up on a schedule, looks at your life configuration (hobbies, schedule, goals), scans the local weather and community discussions, and builds a customized weekend plan for you.
+[![CI](https://github.com/jorgeafonsoblandez/ai-life-planner/actions/workflows/ci.yml/badge.svg)](https://github.com/jorgeafonsoblandez/ai-life-planner/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+Your own proactive AI life planner. Instead of waiting for you to ask, it wakes up every Thursday, reads your life profile (hobbies, free days, goals), checks the local weather and community news, and sends a weekend plan to your Telegram.
 
 ## How it works
 
-The Planner is built around a single `config.json` file where you define your "Life Profile":
-- **Who and Where:** Your location (for weather).
-- **Logistics:** Do you have a car? What is your budget? 
-- **Quests:** What are you currently looking for? (e.g., "Buying a used couch", "Finding a tech job").
-- **Preferences:** What language, tone, and length should the AI use? (e.g., "Spanish, sarcastic, max 3 bullet points").
+```mermaid
+flowchart LR
+    A[config.json<br/>life profile] --> P[planner.py]
+    B[Open-Meteo<br/>7-day forecast] --> P
+    C[Reddit<br/>top posts of the week] --> P
+    M[(memory.json<br/>posts already sent)] <--> P
+    P -- prompt + JSON schema --> G[Gemini]
+    G -- structured Plan --> P
+    P -- escaped HTML, split to 4096 chars --> T[Telegram]
+```
 
-### The Data Engine
-When the script runs, it fetches:
-1. **Weather:** A free, hyper-local forecast for your coordinates via Open-Meteo.
-2. **Community News:** Top posts from your configured Subreddits (e.g., `r/auckland` for local events, or `r/technology` for your hobbies) to find real, high-signal news and deals.
-3. **Memory State:** It remembers what it has already told you, so it never bothers you with the same Reddit post or deal twice!
-4. **Time Context:** It injects the current date into the AI prompt so it knows what "tomorrow" means.
+1. **Life profile.** One `config.json` holds who and where you are, free days, hobbies, logistics (car, budget, diet), your current **quests** ("buy a used couch under $100") and the tone, language and length of the message.
+2. **Live context.** A free, hyper-local forecast from [Open-Meteo](https://open-meteo.com/) and the week's top posts from the subreddits you choose.
+3. **Memory.** Every post sent is remembered for 60 days, so you never get the same post twice, and the file never grows without limit.
+4. **Structured AI output.** Gemini answers in JSON that matches a [Pydantic](https://docs.pydantic.dev/) schema (days, quest steps, news). The script renders the Telegram HTML itself and escapes every value, so a stray `<` or `&` cannot break the message.
+5. **Reliable delivery.** Long plans are split under Telegram's 4096-character limit. Gemini errors such as `503` are retried. Memory is saved only after the message has been delivered.
 
-It feeds all of this to **Gemini 2.5 Flash**, which synthesizes the ultimate plan and pings it to your Telegram.
+The message has this shape (content is illustrative):
 
----
+> **Sunny weekend ahead ☀️**
+>
+> **🗓️ Weekend**
+> - **Saturday** *(clear, 21°C)*: an outdoor hike reachable by public transport
+> - **Sunday** *(rain)*: a free indoor activity in the city
+>
+> **🎯 Used couch under $100**
+> - concrete steps for this weekend
+>
+> **📰 News**
+> - linked Reddit posts that match your quests or hobbies
 
-## 🚀 How to Run It (Two Options)
+## Setup
 
-### 💻 Option 1: Run Locally (Best for Testing)
-Run the planner directly from your computer terminal.
+### Option 1: run locally
 
-1. Duplicate `.env.example` and rename it to `.env`.
-2. Open `.env` and paste your **Gemini API Key** and **Telegram Bot credentials**.
-3. Duplicate `config.example.json` and rename it to `config.json`.
-4. Edit `config.json` to match your personal life, exact location, and interests.
-5. Install the requirements and run the app:
-   ```bash
-   pip install -r requirements.txt
-   python planner.py
-   ```
+```bash
+cp .env.example .env                # add your Gemini key and Telegram bot credentials
+cp config.example.json config.json  # describe your life
+pip install -r requirements.txt
+python planner.py --dry-run         # print the plan without sending or saving memory
+python planner.py                   # send it to Telegram
+```
 
-### ☁️ Option 2: Run in the Cloud (Fully Automated)
-Run the planner serverlessly on GitHub so it automatically pings your phone every Thursday afternoon!
+| Flag | What it does |
+| --- | --- |
+| `--dry-run` | Print the plan. Nothing is sent and `memory.json` is not changed. |
+| `--config PATH` | Use another profile file instead of `config.json`. |
 
-1. Fork or push this repository to your own GitHub account.
-2. Go to your repository's **Settings -> Secrets and variables -> Actions**.
-3. Add these secrets exactly as they appear:
+Set `GEMINI_MODEL` (env) or `preferences.model` (config) to use another model. The default is `gemini-3.6-flash`.
+
+### Option 2: run in the cloud with GitHub Actions
+
+1. Fork or push this repository to your GitHub account.
+2. In **Settings > Secrets and variables > Actions**, add these secrets:
    - `TELEGRAM_BOT_TOKEN`
    - `TELEGRAM_CHAT_ID`
    - `GEMINI_API_KEY`
-   - `CONFIG_JSON` *(Optional but recommended: Paste the entire contents of your personal `config.json` file here so the cloud version uses your real data. If you skip this, it will run using the generic `config.example.json` data!)*
-4. The Planner will now automatically run every Thursday! 
-   - *Want a plan right now?* Go to the **Actions** tab, click **AI Life Planner**, and click the **Run workflow** button to trigger it manually.
+   - `CONFIG_JSON` (optional, recommended): the full contents of your `config.json`. Without it, the run uses `config.example.json`.
+3. Optional: add a repository **variable** `GEMINI_MODEL` to change the model.
+4. The planner runs every Thursday at 05:00 UTC. To run it now, open **Actions > AI Life Planner > Run workflow**.
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+ruff check . && ruff format --check .
+pytest
+```
+
+The tests mock every network call, so they need no API keys. CI runs lint and tests on Python 3.12 and 3.13 for every push.
+
+## License
+
+[MIT](LICENSE)
