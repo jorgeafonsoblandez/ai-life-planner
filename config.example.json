@@ -32,12 +32,27 @@
     "I want to find a new house to rent"
   ],
   "data_sources": {
-    "subreddits": [
-      "auckland",
-      "newzealand",
-      "technology",
-      "hiking"
-    ]
+    "feeds": [
+      {
+        "name": "Eventfinda Auckland",
+        "url": "https://www.eventfinda.co.nz/feed/events/auckland/whatson/upcoming.rss"
+      },
+      {
+        "name": "RNZ National",
+        "url": "https://www.rnz.co.nz/rss/national.xml"
+      },
+      {
+        "name": "Hacker News",
+        "url": "https://hnrss.org/frontpage?points=150"
+      }
+    ],
+    "news_searches": [
+      "Auckland events this weekend",
+      "Auckland hiking",
+      "junior developer jobs Auckland"
+    ],
+    "news_language": "en-NZ",
+    "news_country": "NZ"
   },
   "preferences": {
     "language": "English",

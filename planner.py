@@ -1,8 +1,8 @@
 """AI Life Planner.
 
 Wakes up on a schedule, reads your life profile (config.json), pulls the local
-weather and fresh community posts, asks Gemini for a weekend plan and sends it
-to Telegram.
+weather and fresh items from the news and event feeds you choose (RSS or Atom),
+asks Gemini for a weekend plan and sends it to Telegram.
 
 Gemini returns structured JSON (see ``Plan``) and this script renders the
 Telegram HTML itself, so every value is escaped and the message can never
@@ -15,10 +15,14 @@ import argparse
 import html
 import json
 import os
+import re
 import sys
 import time
-from datetime import date, datetime, timedelta
+import xml.etree.ElementTree as ET
+from datetime import UTC, date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+from urllib.parse import urlencode
 
 import requests
 from dotenv import load_dotenv
@@ -28,14 +32,15 @@ load_dotenv()
 
 DEFAULT_MODEL = "gemini-3.6-flash"
 MEMORY_FILE = Path("memory.json")
-MEMORY_DAYS = 60  # forget seen posts after this many days
+MEMORY_DAYS = 60  # forget seen feed items after this many days
 TELEGRAM_LIMIT = 4096  # Telegram's hard cap on one message
 MAX_RETRIES = 5
 RETRY_DELAY = 60  # seconds between Gemini retries
-# Reddit's API rules ask for "<platform>:<app id>:<version> (by /u/<user>)".
-USER_AGENT = "python:ai-life-planner:v2.1 (personal weekend planner)"
-REDDIT_TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
-REDDIT_API = "https://oauth.reddit.com"
+USER_AGENT = "ai-life-planner/2.2 (+https://github.com/jorgeafonsoblandez/ai-life-planner)"
+ITEMS_PER_FEED = 10  # newest items read from each feed
+MAX_ITEM_AGE_DAYS = 14  # ignore older items when the feed gives a date
+MAX_ITEMS = 40  # cap on items sent to Gemini, to keep the prompt small
+ATOM = "{http://www.w3.org/2005/Atom}"
 
 
 # ---------------------------------------------------------------- plan schema
@@ -62,7 +67,7 @@ class Plan(BaseModel):
     headline: str = Field(description="One-line opener for the message.")
     days: list[DayPlan]
     quests: list[QuestAdvice]
-    news: list[NewsItem] = Field(description="Empty when there is no new community data.")
+    news: list[NewsItem] = Field(description="Empty when there are no new feed items.")
     sign_off: str = Field(description="Closing line. No questions, no offers of help.")
 
 
@@ -81,24 +86,22 @@ def load_config(path: Path | None = None) -> dict:
 
 
 def load_memory(path: Path = MEMORY_FILE, today: date | None = None) -> dict:
-    """Load seen posts as {post_id: iso_date}, migrating the old list format."""
+    """Load seen items as {item_id: iso_date}, migrating older formats."""
     today = today or date.today()
     if not path.exists():
-        return {"seen_reddit_posts": {}}
+        return {"seen_items": {}}
     memory = json.loads(path.read_text(encoding="utf-8"))
-    seen = memory.get("seen_reddit_posts", {})
+    seen = memory.pop("seen_reddit_posts", None)  # v1/v2 only read Reddit
     if isinstance(seen, list):  # v1 stored a bare list of ids
-        seen = {post_id: today.isoformat() for post_id in seen}
-    memory["seen_reddit_posts"] = seen
+        seen = {item_id: today.isoformat() for item_id in seen}
+    memory["seen_items"] = {**(seen or {}), **memory.get("seen_items", {})}
     return memory
 
 
 def prune_memory(memory: dict, today: date | None = None, days: int = MEMORY_DAYS) -> dict:
-    """Drop posts seen more than ``days`` ago so memory.json stays small."""
+    """Drop items seen more than ``days`` ago so memory.json stays small."""
     cutoff = ((today or date.today()) - timedelta(days=days)).isoformat()
-    memory["seen_reddit_posts"] = {
-        post_id: seen for post_id, seen in memory["seen_reddit_posts"].items() if seen >= cutoff
-    }
+    memory["seen_items"] = {item_id: seen for item_id, seen in memory["seen_items"].items() if seen >= cutoff}
     return memory
 
 
@@ -130,85 +133,110 @@ def fetch_weather(lat: float, lon: float) -> dict | None:
         return None
 
 
-def reddit_user_agent() -> str:
-    username = os.getenv("REDDIT_USERNAME")
-    return f"python:ai-life-planner:v2.1 (by /u/{username})" if username else USER_AGENT
+def _text(element: ET.Element | None) -> str:
+    """Plain text of an element: tags stripped, entities decoded, spaces collapsed."""
+    raw = "".join(element.itertext()) if element is not None else ""
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", raw))).strip()
 
 
-def get_reddit_token(client_id: str, client_secret: str) -> str | None:
-    """App-only OAuth token (client credentials): no Reddit login needed.
-
-    Reddit no longer serves anonymous requests (JSON gets 403, RSS gets 429
-    with a zero quota), so the API needs a token from a free "script" app.
-    """
-    try:
-        response = requests.post(
-            REDDIT_TOKEN_URL,
-            auth=(client_id, client_secret),
-            data={"grant_type": "client_credentials"},
-            headers={"User-Agent": reddit_user_agent()},
-            timeout=10,
-        )
-        response.raise_for_status()
-        return response.json()["access_token"]
-    except (requests.RequestException, ValueError, KeyError) as e:
-        print(f"⚠️ Reddit login failed, skipping community posts: {e}")
+def _parse_date(value: str) -> datetime | None:
+    """RSS (RFC 822) or Atom (ISO 8601) date, as an aware datetime."""
+    if not value:
         return None
-
-
-def fetch_reddit(subreddits: list[str], memory: dict, token: str, today: date | None = None) -> list[dict]:
-    """Top posts of the week that we have not sent before."""
-    print("📱 Fetching community posts...")
-    stamp = (today or date.today()).isoformat()
-    seen = memory["seen_reddit_posts"]
-    headers = {"Authorization": f"bearer {token}", "User-Agent": reddit_user_agent()}
-    new_posts = []
-    for sub in subreddits:
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
         try:
-            response = requests.get(
-                f"{REDDIT_API}/r/{sub}/top",
-                params={"t": "week", "limit": 15, "raw_json": 1},
-                headers=headers,
-                timeout=10,
-            )
+            parsed = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def parse_feed(content: bytes, source: str) -> list[dict]:
+    """Items of an RSS 2.0 or Atom feed as dicts (id, source, title, summary, url, published)."""
+    root = ET.fromstring(content)
+    items = []
+    for node in root.iter("item"):  # RSS 2.0
+        link = _text(node.find("link"))
+        items.append(
+            {
+                "id": _text(node.find("guid")) or link,
+                "title": _text(node.find("title")),
+                "summary": _text(node.find("description")),
+                "url": link,
+                "published": _parse_date(_text(node.find("pubDate"))),
+            }
+        )
+    for node in root.iter(f"{ATOM}entry"):  # Atom
+        links = node.findall(f"{ATOM}link")
+        link = next((a.get("href") for a in links if a.get("rel", "alternate") == "alternate"), None)
+        link = link or (links[0].get("href") if links else "")
+        items.append(
+            {
+                "id": _text(node.find(f"{ATOM}id")) or link,
+                "title": _text(node.find(f"{ATOM}title")),
+                "summary": _text(node.find(f"{ATOM}summary")) or _text(node.find(f"{ATOM}content")),
+                "url": link,
+                "published": _parse_date(_text(node.find(f"{ATOM}published")) or _text(node.find(f"{ATOM}updated"))),
+            }
+        )
+    return [{**item, "source": source} for item in items if item["title"] and item["id"]]
+
+
+def news_search_url(query: str, language: str = "en-NZ", country: str = "NZ") -> str:
+    """Google News RSS for a search query: any topic becomes a feed."""
+    lang = language.split("-")[0]
+    params = {"q": query, "hl": language, "gl": country, "ceid": f"{country}:{lang}"}
+    return "https://news.google.com/rss/search?" + urlencode(params)
+
+
+def feed_sources(config: dict) -> list[tuple[str, str]]:
+    """(name, url) for every feed and news search in the config's data_sources."""
+    sources = config.get("data_sources", {})
+    feeds = [(f.get("name") or f["url"], f["url"]) for f in sources.get("feeds", []) if f.get("url")]
+    searches = sources.get("news_searches", [])
+    if not feeds and not searches:  # older configs: fall back to local events news
+        city = config.get("user", {}).get("location", "").split(",")[0].strip()
+        searches = [f"{city} events this weekend"] if city else []
+    language, country = sources.get("news_language", "en-NZ"), sources.get("news_country", "NZ")
+    return feeds + [(f"News: {q}", news_search_url(q, language, country)) for q in searches]
+
+
+def fetch_feeds(sources: list[tuple[str, str]], memory: dict, now: datetime | None = None) -> list[dict]:
+    """New, recent items from every feed. A broken feed is skipped, never fatal."""
+    print("📰 Fetching news and event feeds...")
+    now = now or datetime.now(UTC)
+    oldest = now - timedelta(days=MAX_ITEM_AGE_DAYS)
+    seen = memory["seen_items"]
+    new_items = []
+    for name, url in sources:
+        try:
+            response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=15)
             response.raise_for_status()
-            children = response.json().get("data", {}).get("children", [])
-        except (requests.RequestException, ValueError) as e:
-            print(f"⚠️ r/{sub} failed: {e}")
+            items = parse_feed(response.content, name)
+        except (requests.RequestException, ET.ParseError) as e:
+            print(f"⚠️ Feed '{name}' failed: {e}")
             continue
-        for child in children:
-            post = child["data"]
-            if post["id"] in seen:
-                continue
-            seen[post["id"]] = stamp
-            new_posts.append(
+        fresh = [i for i in items if i["id"] not in seen and (not i["published"] or i["published"] >= oldest)]
+        for item in fresh[:ITEMS_PER_FEED]:
+            seen[item["id"]] = now.date().isoformat()
+            new_items.append(
                 {
-                    "subreddit": sub,
-                    "title": post["title"],
-                    "text": post.get("selftext", "")[:500],
-                    "score": post["score"],
-                    "url": f"https://reddit.com{post['permalink']}",
+                    "source": item["source"],
+                    "title": item["title"],
+                    "summary": item["summary"][:400],
+                    "url": item["url"],
+                    "published": item["published"].date().isoformat() if item["published"] else None,
                 }
             )
-    return new_posts
-
-
-def fetch_community_posts(subreddits: list[str], memory: dict) -> list[dict]:
-    """Reddit posts when REDDIT_CLIENT_ID/SECRET are set, otherwise none."""
-    if not subreddits:
-        return []
-    client_id, client_secret = os.getenv("REDDIT_CLIENT_ID"), os.getenv("REDDIT_CLIENT_SECRET")
-    if not client_id or not client_secret:
-        print("ℹ️ No REDDIT_CLIENT_ID/REDDIT_CLIENT_SECRET: skipping community posts.")
-        return []
-    token = get_reddit_token(client_id, client_secret)
-    return fetch_reddit(subreddits, memory, token) if token else []
+    return new_items[:MAX_ITEMS]
 
 
 # ---------------------------------------------------------------- AI
 
 
-def build_prompt(config: dict, weather: dict | None, posts: list[dict], now: datetime | None = None) -> str:
+def build_prompt(config: dict, weather: dict | None, items: list[dict], now: datetime | None = None) -> str:
     now = now or datetime.now()
     user = config.get("user", {})
     interests = config.get("interests", {})
@@ -229,14 +257,14 @@ Logistics: {json.dumps(config.get("logistics", {}))}
 === WEATHER (daily) ===
 {json.dumps(weather["daily"]) if weather else "Unavailable."}
 
-=== NEW COMMUNITY POSTS ===
-{json.dumps(posts) if posts else "None."}
+=== NEW NEWS & EVENTS (from feeds) ===
+{json.dumps(items) if items else "None."}
 
 === RULES ===
 1. One entry in "days" per free day. Sunny: outdoor hobby. Rain: indoor. Respect transport and budget.
 2. For each quest, give specific steps for this weekend: real websites, companies, tactics. Never repeat the goal back.
-3. "news": 2-3 posts relevant to their quests or hobbies, with the post URL exactly as given.
-   Empty list if there are no posts.
+3. "news": 2-3 items relevant to their quests, hobbies or free days (events first), with the URL
+   exactly as given. Empty list if there are no items or none is relevant.
 4. Length: {prefs.get("message_length", "Keep it short.")}
 5. Tone: {prefs.get("tone", "Friendly and concise.")}
 6. Language: {prefs.get("language", "English")}
@@ -360,10 +388,10 @@ def main(argv: list[str] | None = None) -> int:
     memory = prune_memory(load_memory())
     coords = config["user"]["coordinates"]
     weather = fetch_weather(coords["lat"], coords["lon"])
-    posts = fetch_community_posts(config.get("data_sources", {}).get("subreddits", []), memory)
+    items = fetch_feeds(feed_sources(config), memory)
 
     model = os.getenv("GEMINI_MODEL") or config.get("preferences", {}).get("model") or DEFAULT_MODEL
-    plan = generate_plan(build_prompt(config, weather, posts), model, api_key)
+    plan = generate_plan(build_prompt(config, weather, items), model, api_key)
     if not plan:
         return 1
     message = render_plan(plan)

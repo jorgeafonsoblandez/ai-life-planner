@@ -12,16 +12,16 @@ Your own proactive AI life planner. Instead of waiting for you to ask, it wakes 
 flowchart LR
     A[config.json<br/>life profile] --> P[planner.py]
     B[Open-Meteo<br/>7-day forecast] --> P
-    C[Reddit API<br/>top posts of the week] --> P
-    M[(memory.json<br/>posts already sent)] <--> P
+    C[RSS / Atom feeds<br/>events, news, searches] --> P
+    M[(memory.json<br/>items already sent)] <--> P
     P -- prompt + JSON schema --> G[Gemini]
     G -- structured Plan --> P
     P -- escaped HTML, split to 4096 chars --> T[Telegram]
 ```
 
 1. **Life profile.** One `config.json` holds who and where you are, free days, hobbies, logistics (car, budget, diet), your current **quests** ("buy a used couch under $100") and the tone, language and length of the message.
-2. **Live context.** A free, hyper-local forecast from [Open-Meteo](https://open-meteo.com/) and the week's top posts from the subreddits you choose, read through Reddit's official API with an app-only OAuth token.
-3. **Memory.** Every post sent is remembered for 60 days, so you never get the same post twice, and the file never grows without limit.
+2. **Live context.** A free, hyper-local forecast from [Open-Meteo](https://open-meteo.com/) and new items from the RSS or Atom feeds you choose: local events, news sites, blogs, and Google News searches for any topic. No accounts or API keys.
+3. **Memory.** Every item sent is remembered for 60 days, so you never get the same one twice, and the file never grows without limit. Items older than 14 days are ignored.
 4. **Structured AI output.** Gemini answers in JSON that matches a [Pydantic](https://docs.pydantic.dev/) schema (days, quest steps, news). The script renders the Telegram HTML itself and escapes every value, so a stray `<` or `&` cannot break the message.
 5. **Reliable delivery.** Long plans are split under Telegram's 4096-character limit. Gemini errors such as `503` are retried. Memory is saved only after the message has been delivered.
 
@@ -37,20 +37,30 @@ The message has this shape (content is illustrative):
 > - concrete steps for this weekend
 >
 > **📰 News**
-> - linked Reddit posts that match your quests or hobbies
+> - linked events and news that match your quests, hobbies or free days
 
 ## Setup
 
-### Reddit access (for the News section)
+### News and event sources
 
-Reddit no longer serves anonymous requests: the public JSON returns `403` and RSS feeds return `429` with no quota. The planner therefore uses the official API with app-only OAuth, which needs no Reddit login.
+Set them in `data_sources` in `config.json`:
 
-1. Open <https://www.reddit.com/prefs/apps> and click **create another app**.
-2. Choose **script**, give it any name, and use `http://localhost:8080` as the redirect URI.
-3. Copy the ID under the app name to `REDDIT_CLIENT_ID` and the **secret** to `REDDIT_CLIENT_SECRET`.
-4. Optional: set `REDDIT_USERNAME`, which Reddit asks for in the User-Agent.
+```json
+"data_sources": {
+  "feeds": [
+    {"name": "Eventfinda Auckland", "url": "https://www.eventfinda.co.nz/feed/events/auckland/whatson/upcoming.rss"},
+    {"name": "RNZ National", "url": "https://www.rnz.co.nz/rss/national.xml"}
+  ],
+  "news_searches": ["Auckland events this weekend", "junior developer jobs Auckland"],
+  "news_language": "en-NZ",
+  "news_country": "NZ"
+}
+```
 
-Without these values the planner still runs: it skips community posts and the plan has no News section.
+- `feeds`: any RSS 2.0 or Atom feed (event listings, local news, blogs, job boards).
+- `news_searches`: each query becomes a [Google News](https://news.google.com/) RSS search, so any topic works without finding a feed. `news_language` and `news_country` pick the edition.
+- A feed that fails or returns invalid XML is skipped; the plan is still sent.
+- With no feeds and no searches, the planner searches for events in your `user.location`.
 
 ### Option 1: run locally
 
@@ -76,9 +86,8 @@ Set `GEMINI_MODEL` (env) or `preferences.model` (config) to use another model. T
    - `TELEGRAM_BOT_TOKEN`
    - `TELEGRAM_CHAT_ID`
    - `GEMINI_API_KEY`
-   - `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET` (optional, for the News section)
    - `CONFIG_JSON` (optional, recommended): the full contents of your `config.json`. Without it, the run uses `config.example.json`.
-3. Optional: add repository **variables** `GEMINI_MODEL` (to change the model) and `REDDIT_USERNAME`.
+3. Optional: add a repository **variable** `GEMINI_MODEL` to change the model.
 4. The planner runs every Thursday at 05:00 UTC. To run it now, open **Actions > AI Life Planner > Run workflow**.
 
 ## Development
