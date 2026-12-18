@@ -15,12 +15,12 @@ on:
         description: Only this profile (id or user name); empty for all
         type: string
         default: ""
+  # The main clock is the cron-dispatch Cloudflare Worker (github.com/jorgeafonsoblandez/cron-dispatch): it starts
+  # this workflow at 07:23 and 15:41 NZDT, on time, with dry_run false. GitHub's own schedule below is only a
+  # backup: it is often hours late and is switched off after 60 days without a commit. Extra runs are harmless:
+  # each profile is planned once per block of free days, and memory.json makes later runs a no-op.
   schedule:
-    # Every day; each profile is planned once, from schedule.send_days_before days before its free days.
-    # Two times a day, off the hour: GitHub delays or drops scheduled runs at busy times, and memory.json
-    # makes the second run a no-op when the first one already sent.
-    - cron: "23 18 * * *" # 07:23 NZDT
-    - cron: "41 2 * * *" # 15:41 NZDT
+    - cron: "7 21 * * *" # 10:07 NZDT, backup
 
 permissions:
   contents: read

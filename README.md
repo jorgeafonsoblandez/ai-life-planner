@@ -143,10 +143,14 @@ To find a chat id, message your bot, then open `https://api.telegram.org/bot<TOK
    - `GEMINI_API_KEY`
    - `CONFIG_JSON` (optional, recommended): the full contents of your `config.json`, one profile or a list. Without it, the run uses `config.example.json`.
 3. Optional: add a repository **variable** `GEMINI_MODEL` to change the first model tried.
-4. The workflow runs twice a day and sends each plan once, when it is due. Each run's page shows the plans it made.
+4. The workflow runs every day and sends each plan once, when it is due. Each run's page shows the plans it made.
 5. To try it, open **Actions > AI Life Planner > Run workflow**. `dry_run` is on by default: the plans appear on the run page and nothing is sent. Turn on `force` and off `dry_run` to send one now.
 
-GitHub switches off scheduled workflows in public repositories after 60 days without a commit. To avoid that, and GitHub's late scheduled runs, trigger the workflow from [cron-dispatch](https://github.com/jorgeafonsoblandez/cron-dispatch) instead.
+GitHub's own schedule is often hours late, and it is switched off in public repositories after 60 days without a commit. So the main clock is a [cron-dispatch](https://github.com/jorgeafonsoblandez/cron-dispatch) Cloudflare Worker with this target, and the workflow's `schedule` is only a once-a-day backup:
+
+```jsonc
+{ "repo": "you/ai-life-planner", "workflow": "planner_cron.yml", "inputs": { "dry_run": false } }
+```
 
 ## Development
 
