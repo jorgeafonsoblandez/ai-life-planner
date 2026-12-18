@@ -79,6 +79,66 @@ Full plan next time.
 
 ## Setup
 
+### Make your profile by describing yourself
+
+No form to fill in. Say who you are in a few sentences and the setup writes the profile:
+
+```bash
+python setup_profile.py
+```
+
+```text
+Describe yourself in a few sentences: where you live, your free days, hobbies, current goals,
+how you get around and your budget. Finish with an empty line.
+
+I'm Sam, I live in Takapuna on Auckland's North Shore. I work weekends so my days off are Tuesday and
+Wednesday. I love swimming, paddleboarding and coastal walks, and indoors I like board game cafes and
+pottery classes. I'm vegetarian. I don't drive, I take the bus or ferry. Keep it under 80 dollars. Right
+now I'm trying to find a part-time marketing job and want to make some friends since I just moved here.
+
+Name:        Sam
+Location:    Takapuna, Auckland, New Zealand  (found: Takapuna, Auckland, New Zealand, Pacific/Auckland)
+Free days:   Tuesday, Wednesday  (plan arrives 2 days before)
+Outdoors:    Swimming, Paddleboarding, Coastal walks
+Social:      Board game cafes, Pottery classes
+Quests:      Find a part-time marketing job.
+             Make new friends in Auckland after moving here.
+Getting around: Bus or ferry
+Budget:      Under $80 NZD
+Searches:    Takapuna Auckland events; Auckland paddleboarding coastal walks events; Auckland board game cafes pottery workshops; Auckland part-time marketing jobs; Auckland social meetups make friends
+Feeds:       -
+Telegram:    TELEGRAM_CHAT_ID default
+Guessed:     Assumed currency is NZD based on location.
+             Defaulted language to English.
+             Defaulted tone to friendly, concise and actionable with emojis.
+             Defaulted message length to at most 3 bullet points per section.
+
+Save to config.json? [Y/n]
+```
+
+(A real run, with a made-up person.) Gemini turns the description into a profile and lists what it had to
+guess. [Open-Meteo](https://open-meteo.com/en/docs/geocoding-api) finds the coordinates and time zone. Any feed it
+suggests is downloaded and dropped if it does not work. If `TELEGRAM_BOT_TOKEN` is set, it picks up the chat
+from the last message sent to your bot, so every person gets their own chat. A second person is added to the
+same `config.json`, and at the end it offers to store the file as the `CONFIG_JSON` GitHub secret (it uses
+the [GitHub CLI](https://cli.github.com)).
+
+Change a profile in the same way when life changes:
+
+```bash
+python setup_profile.py --update sam "got the marketing job; now I want to learn to surf"
+```
+
+Everything not mentioned stays as it was. Add `--upload` to update the GitHub secret straight away.
+
+| Flag | What it does |
+| --- | --- |
+| `--about TEXT`, `--about-file FILE` | Give the description without being asked |
+| `--update PROFILE CHANGE` | Change an existing profile in plain words |
+| `--upload` | Store the profiles as the `CONFIG_JSON` secret (`--repo OWNER/NAME` for another repository) |
+| `--no-telegram` | Do not look for the Telegram chat |
+| `--yes` | Save without asking |
+
 ### News and event sources
 
 Set them in `data_sources` in `config.json`:
@@ -104,8 +164,8 @@ Set them in `data_sources` in `config.json`:
 
 ```bash
 cp .env.example .env                # add your Gemini key and Telegram bot credentials
-cp config.example.json config.json  # describe your life
 pip install -r requirements.txt
+python setup_profile.py             # describe yourself; writes config.json
 python planner.py --dry-run         # print the plan without sending or saving memory
 python planner.py                   # send it to Telegram
 ```

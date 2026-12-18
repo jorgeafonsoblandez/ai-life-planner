@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 load_dotenv()
 
@@ -499,8 +499,16 @@ def model_chain(config: dict) -> list[str]:
     return chain
 
 
-def generate_plan(prompt: str, models: list[str], api_key: str, sleep=time.sleep, client=None) -> Plan | None:
-    """Ask Gemini for a ``Plan``, moving down ``models`` when one keeps failing (e.g. 503 under load)."""
+def ask_structured(
+    prompt: str,
+    schema: type[BaseModel],
+    models: list[str],
+    api_key: str,
+    sleep=time.sleep,
+    client=None,
+    temperature: float = 0.7,
+) -> BaseModel | None:
+    """Ask Gemini for JSON matching ``schema``, moving down ``models`` when one keeps failing (e.g. 503)."""
     from google.genai import types
 
     if client is None:
@@ -509,22 +517,25 @@ def generate_plan(prompt: str, models: list[str], api_key: str, sleep=time.sleep
         # Without a timeout one stuck request can hold the whole run; a timeout counts as a failed attempt.
         client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS))
     config = types.GenerateContentConfig(
-        temperature=0.7,
+        temperature=temperature,
         response_mime_type="application/json",
-        response_schema=Plan,
+        response_schema=schema,
     )
     for model in models:
         print(f"🧠 Asking {model}...")
         for attempt in range(1, ATTEMPTS_PER_MODEL + 1):
             try:
                 response = client.models.generate_content(model=model, contents=prompt, config=config)
-                if isinstance(response.parsed, Plan):
+                if isinstance(response.parsed, schema):
                     return response.parsed
-                return Plan.model_validate_json(response.text)
+                return schema.model_validate_json(response.text)
             except Exception as e:  # SDK raises several error types; most are worth another try
                 message = str(e).splitlines()[0][:200]
                 print(f"⚠️ {model} attempt {attempt}/{ATTEMPTS_PER_MODEL} failed: {message}")
-                if isinstance(e, (ValueError, TypeError)) or "INVALID_ARGUMENT" in message:
+                # A malformed answer (ValidationError, a ValueError) is worth a retry; a request the SDK
+                # refuses to build, or Gemini calls invalid, fails the same way on every model.
+                invalid_request = isinstance(e, (ValueError, TypeError)) and not isinstance(e, ValidationError)
+                if invalid_request or "INVALID_ARGUMENT" in message:
                     print("❌ The request itself is invalid, so no model can answer it.")
                     return None
                 if re.search(r"\b(404|NOT_FOUND)\b", message):
@@ -533,6 +544,11 @@ def generate_plan(prompt: str, models: list[str], api_key: str, sleep=time.sleep
                     sleep(BACKOFF[min(attempt - 1, len(BACKOFF) - 1)])
     print("❌ Every Gemini model failed.")
     return None
+
+
+def generate_plan(prompt: str, models: list[str], api_key: str, sleep=time.sleep, client=None) -> Plan | None:
+    """Ask Gemini for a ``Plan``."""
+    return ask_structured(prompt, Plan, models, api_key, sleep, client)
 
 
 def basic_plan(config: dict, days: list[date], forecast: dict[str, dict], items: list[dict]) -> Plan:

@@ -388,6 +388,19 @@ def test_generate_plan_stops_at_once_on_an_invalid_request():
     assert models.calls == ["a"]
 
 
+def test_generate_plan_retries_a_malformed_answer():
+    class Garbled(FakeModels):
+        def generate_content(self, model, contents, config):
+            self.calls.append(model)
+            if len(self.calls) == 1:
+                return MagicMock(parsed=None, text='{"headline": "x"}')  # missing fields
+            return MagicMock(parsed=make_plan())
+
+    models = Garbled({})
+    plan = planner.generate_plan("p", ["a"], "k", sleep=lambda s: None, client=MagicMock(models=models))
+    assert plan is not None and models.calls == ["a", "a"]
+
+
 def test_plan_schema_is_accepted_by_gemini_sdk():
     """The SDK refuses some pydantic features (defaults); build the real request config offline."""
     from google.genai import _transformers, types
