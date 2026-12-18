@@ -242,6 +242,19 @@ def test_fetch_feeds_cache_downloads_shared_feed_once(monkeypatch):
     assert [i["title"] for i in a] == [i["title"] for i in b]
 
 
+def test_get_feed_spaces_requests_and_retries_429(monkeypatch):
+    replies = iter([MagicMock(status_code=429, headers={"Retry-After": "7"}), MagicMock(status_code=200)])
+    monkeypatch.setattr(planner.requests, "get", lambda *a, **k: next(replies))
+    monkeypatch.setattr(planner, "_last_request", {})
+    waits, now = [], [100.0]
+    r = planner.get_feed("https://news.example/rss?q=a", sleep=waits.append, clock=lambda: now[0])
+    assert r.status_code == 200
+    assert waits == [7, 2.0]  # Retry-After, then the 2 s gap to the same host
+    monkeypatch.setattr(planner.requests, "get", lambda *a, **k: MagicMock(status_code=429, headers={}))
+    now[0] = 200.0
+    assert planner.get_feed("https://other.example/x", sleep=waits.append, clock=lambda: now[0]).status_code == 429
+
+
 def test_clean_url_drops_tracking():
     assert planner._clean_url("https://x.example/a?utm_medium=rss&id=3&utm_source=f") == "https://x.example/a?id=3"
     assert planner._clean_url("https://x.example/a?utm_medium=rss") == "https://x.example/a"

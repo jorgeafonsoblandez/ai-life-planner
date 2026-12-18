@@ -393,8 +393,34 @@ def _clean_url(url: str) -> str:
     return base + ("?" + "&".join(kept) if kept else "")
 
 
+_last_request: dict[str, float] = {}
+
+
+def get_feed(url: str, sleep=time.sleep, gap: float = 2.0, clock=time.monotonic):
+    """GET a feed politely: ``gap`` seconds between requests to one host, one retry after a 429.
+
+    Google News answers 429 when GitHub's shared runners send several searches in a row.
+    """
+    host = url.split("/")[2] if "//" in url else url
+    for attempt in range(2):
+        wait = _last_request.get(host, -gap) + gap - clock()
+        if wait > 0:
+            sleep(wait)
+        _last_request[host] = clock()
+        response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=15)
+        if response.status_code != 429 or attempt:
+            return response
+        retry_after = response.headers.get("Retry-After", "")
+        sleep(min(int(retry_after), 60) if retry_after.isdigit() else 15)
+    return response
+
+
 def fetch_feeds(
-    sources: list[tuple[str, str]], seen: dict, now: datetime | None = None, cache: dict | None = None
+    sources: list[tuple[str, str]],
+    seen: dict,
+    now: datetime | None = None,
+    cache: dict | None = None,
+    sleep=time.sleep,
 ) -> list[dict]:
     """New, recent items from every feed, marked in ``seen``. A broken feed is skipped, never fatal.
 
@@ -408,7 +434,7 @@ def fetch_feeds(
     for name, url in sources:
         if url not in cache:
             try:
-                response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=15)
+                response = get_feed(url, sleep)
                 response.raise_for_status()
                 cache[url] = parse_feed(response.content, name)
             except (requests.RequestException, ET.ParseError) as e:
