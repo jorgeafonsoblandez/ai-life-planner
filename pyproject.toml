@@ -1,6 +1,6 @@
 [project]
 name = "ai-life-planner"
-version = "2.0.0"
+version = "3.0.0"
 description = "A proactive AI planner that sends you a weekend plan on Telegram."
 requires-python = ">=3.11"
 license = "MIT"

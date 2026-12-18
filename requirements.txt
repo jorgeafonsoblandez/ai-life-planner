@@ -2,3 +2,4 @@ requests==2.34.2
 google-genai==3.9.0
 pydantic==2.14.4
 python-dotenv==1.2.4
+tzdata==2026.6

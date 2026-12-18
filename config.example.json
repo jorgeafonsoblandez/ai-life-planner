@@ -5,13 +5,18 @@
     "coordinates": {
       "lat": -36.8485,
       "lon": 174.7633
-    }
+    },
+    "timezone": "Pacific/Auckland"
+  },
+  "telegram": {
+    "chat_id": ""
   },
   "schedule": {
     "free_days": [
       "Saturday",
       "Sunday"
-    ]
+    ],
+    "send_days_before": 2
   },
   "interests": {
     "outdoors": [
@@ -63,5 +68,6 @@
     "transportation": "I use public transit and walk. I do not have a car.",
     "budget": "Prefer free or cheap activities. Max $50 for the weekend.",
     "dietary": "No restrictions"
-  }
+  },
+  "notes": ""
 }

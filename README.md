@@ -4,65 +4,77 @@
 ![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Your own proactive AI life planner. Instead of waiting for you to ask, it wakes up every Thursday, reads your life profile (hobbies, free days, goals), checks the local weather and community news, and sends a weekend plan to your Telegram.
+Your own proactive AI life planner. Instead of waiting for you to ask, it reads your life profile (hobbies, free days, goals), checks the forecast for your exact free days and fresh local events and news, and sends a plan to your Telegram two days before your free days start. One run can plan for a whole household, each person on their own days and in their own chat.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    A[config.json<br/>life profile] --> P[planner.py]
-    B[Open-Meteo<br/>7-day forecast] --> P
+    A[config.json<br/>one or more profiles] --> P[planner.py]
+    B[Open-Meteo<br/>forecast for the free days] --> P
     C[RSS / Atom feeds<br/>events, news, searches] --> P
-    M[(memory.json<br/>items already sent)] <--> P
-    P -- prompt + JSON schema --> G[Gemini]
+    M[(memory.json<br/>per profile: items sent,<br/>last plan, past suggestions)] <--> P
+    P -- prompt + JSON schema --> G[Gemini<br/>model fallback chain]
     G -- structured Plan --> P
     P -- escaped HTML, split to 4096 chars --> T[Telegram]
 ```
 
-1. **Life profile.** One `config.json` holds who and where you are, free days, hobbies, logistics (car, budget, diet), your current **quests** ("buy a used couch under $100") and the tone, language and length of the message.
-2. **Live context.** A free, hyper-local forecast from [Open-Meteo](https://open-meteo.com/) and new items from the RSS or Atom feeds you choose: local events, news sites, blogs, and Google News searches for any topic. No accounts or API keys.
-3. **Memory.** Every item sent is remembered for 60 days, so you never get the same one twice, and the file never grows without limit. Items older than 14 days are ignored.
-4. **Structured AI output.** Gemini answers in JSON that matches a [Pydantic](https://docs.pydantic.dev/) schema (days, quest steps, news). The script renders the Telegram HTML itself and escapes every value, so a stray `<` or `&` cannot break the message.
-5. **Reliable delivery.** Long plans are split under Telegram's 4096-character limit. Gemini errors such as `503` are retried. Memory is saved only after the message has been delivered.
+1. **Life profiles.** A `config.json` holds one profile, or a list of them: who and where each person is, their free days, hobbies, logistics (car, budget, diet), current **quests** ("buy a used couch under $100"), free-form notes, and the tone, language and length of the message.
+2. **Right days, right time.** The planner runs every day. For each profile it finds the next block of free days (Saturday and Sunday, or Thursday and Friday, or any other set) and sends the plan `send_days_before` days ahead, once per block. A run that GitHub delays or drops is caught up by the next one, and a plan is never sent twice.
+3. **Live context.** The [Open-Meteo](https://open-meteo.com/) forecast for those exact dates, in the location's time zone: conditions in words, temperatures, rain chance, wind, UV, sunrise and sunset. Plus new items from the RSS or Atom feeds you choose: local events, news sites, blogs, and Google News searches for any topic. No accounts or API keys.
+4. **Memory.** Per profile: every feed item sent is remembered for 60 days, so you never see one twice, and the last four plans are remembered, so the suggestions change from week to week.
+5. **Structured AI output.** Gemini answers in JSON that matches a [Pydantic](https://docs.pydantic.dev/) schema (one entry per free day with a cost and, for events, the link; quest steps; news). The script renders the Telegram HTML itself and escapes every value, so a stray `<` or `&` cannot break the message.
+6. **It always arrives.** When a model is overloaded (`503`), the next model in the chain is tried. If every model is down, the run waits for the next day; on the last day before your free days it sends a basic plan from the forecast and the feeds instead of nothing. Telegram rate limits and outages are retried, long plans are split under the 4096-character limit, and memory is saved only after delivery.
 
 ## Sample output
 
-A real run on 15 Dec 2026 with [`config.example.json`](config.example.json) (Auckland, no car, $50 budget): live Open-Meteo forecast, live Eventfinda, RNZ, Hacker News and Google News feeds, and `gemini-3.6-flash`. This is the Telegram message, as `--dry-run` printed it (only the `utm_medium=rss` tracking parameter was removed from the links):
+A real run on 19 Dec 2026 with [`config.example.json`](config.example.json) (Auckland, no car, $50 budget, free on Saturday and Sunday): live Open-Meteo forecast, live Eventfinda, RNZ and Google News feeds, and `gemini-3.8-flash`. This is the Telegram message as `--dry-run` printed it:
 
-> **Here is your actionable plan to make the most of your weekend in Auckland! 🚀**
+> **Your rainy Auckland weekend game plan: cheap laughs, indoor arts, and quest progress 🌧️🎭**
 >
-> **🗓️ Weekend**\
-> \- **Saturday** *(Light drizzle and 23°C)*: Take the bus to Ponsonby to enjoy indoor local pub venues and cheap evening comedy.\
-> \- **Sunday** *(Mild with occasional showers and 21°C)*: Catch a coastal bus to Mission Bay for free live music by the waterfront.
+> **🗓️ Free days**\
+> \- **Saturday 19 Dec** *(Light drizzle (90% rain), 24.8°C, very high UV (9.1).)*: [Head indoors to Ponsonby on the InnerLink bus for live laughs at The $10 Comedy Show.](https://www.eventfinda.co.nz/2026/the-10-comedy-show/auckland/ponsonby) (~$10)\
+> \- **Sunday 20 Dec** *(Light drizzle (72% rain), 21.2°C, breezy (25 km/h), high UV (8.1).)*: Stay out of the damp weather and explore the free exhibitions at Auckland Art Gallery Toi o Tāmaki in the CBD. (Free)
 >
-> **🎯 Buy a used couch under $100**\
-> \- Filter TradeMe and Facebook Marketplace for Auckland listings under $100 with seller delivery.\
-> \- Check local Salvation Army Family Stores along major bus routes for affordable furniture.
+> **🎯 Buy used couch under $100**\
+> \- Set a Trade Me alert for couches with a max price of $100 located in Central Auckland.\
+> \- Check the Salvation Army Family Store on New North Road for walk-in bargains.\
+> \- Browse Facebook Marketplace with a 5km radius filter to minimize transit hurdles.
 >
-> **🎯 Junior developer job hunt**\
-> \- Filter for entry-level software developer roles in Auckland on Seek NZ and LinkedIn.\
-> \- Polish your GitHub profile projects and connect with local engineering managers.
+> **🎯 Find junior developer job**\
+> \- Filter Seek NZ and Trade Me Jobs for junior or graduate developer positions in Auckland.\
+> \- Join the NZ Tech Slack community and introduce yourself in the hiring channel.\
+> \- Polish your GitHub README files on top personal projects to show clean code.
 >
-> **🎯 Find a new house to rent**\
-> \- Set instant alerts on TradeMe Property for Auckland rooms and rentals within your budget.\
-> \- Prioritize listings located near main AT bus lines and train stations.
+> **🎯 Find house to rent**\
+> \- Enable instant notifications on Trade Me Property for rentals near OuterLink bus routes.\
+> \- Review listings on Realestate.co.nz filtering within your weekly budget.\
+> \- Post an ISO flatmate ad on Auckland Flatmates Wanted Facebook groups.
 >
 > **📰 News**\
-> \- [Viaduct Harbour presents The Reflection Tree by Angus Muir](https://www.eventfinda.co.nz/2026/viaduct-harbour-presents-the-reflection-tree-by-angus-muir/auckland): Free waterfront light installation downtown, easily accessible by public transit.\
-> \- [Mission Bay Spring Music Sessions](https://www.eventfinda.co.nz/2026/mission-bay-spring-music-sessions2/auckland/mission-bay): Free live music session near the beach within easy reach via public bus.\
-> \- [The $10 Comedy Show](https://www.eventfinda.co.nz/2026/the-10-comedy-show/auckland/ponsonby): Budget-friendly $10 entertainment option fitting right into your weekend budget limit.
+> \- [New Zealand cybersecurity breaches: Tracking the hacks](https://www.rnz.co.nz/news/business/3233072/new-zealand-cybersecurity-breaches-tracking-the-hacks): Essential industry reading for your junior developer job quest and tech knowledge.\
+> \- 5 Auckland walks that feel like a holiday cool down - OurAuckland: Great trail inspiration for your hiking hobby once the wet weather clears.\
+> \- 10 Of The Best Things To Do In Auckland This Weekend - Urban List: Curated ideas for low-cost indoor entertainment across the city.
 >
-> *Have a fantastic weekend exploring Auckland! 🌟*
+> *Have a fantastic, restful weekend around Auckland! 🚀*
 
-The weekend suggestions follow the forecast (drizzle on Saturday, so indoors) and the logistics (bus, free or cheap). The News section picked three real events from the Eventfinda feed that fit the budget, and linked to them.
+(The last two news items link to long Google News URLs, left out here.) Both days are drizzly, so both suggestions are indoors. Saturday is a real $10 event from the Eventfinda feed, linked, reached by bus, and within the budget.
 
-And the console log of that run:
+When every model was failing, the same run sent this basic plan instead:
 
 ```text
-🚀 Starting AI Life Planner...
-🌤️ Fetching weather...
-📰 Fetching news and event feeds...
-🧠 Asking gemini-3.6-flash...
+Gemini was unavailable, so here is the basic outlook.
+
+🗓️ Free days
+- Saturday 19 Dec (light drizzle, 16-25°C): Tech events
+- Sunday 20 Dec (light drizzle, 16-21°C): Live music
+
+📰 News
+- Christmas Party: Eventfinda Auckland
+- Ultimate Rage 42: Eventfinda Auckland
+- Up My Xmas Tree: Eventfinda Auckland
+
+Full plan next time.
 ```
 
 ## Setup
@@ -100,10 +112,27 @@ python planner.py                   # send it to Telegram
 
 | Flag | What it does |
 | --- | --- |
-| `--dry-run` | Print the plan. Nothing is sent and `memory.json` is not changed. |
-| `--config PATH` | Use another profile file instead of `config.json`. |
+| `--dry-run` | Plan every profile now and print it. Nothing is sent and `memory.json` is not changed. |
+| `--force` | Plan and send now, even if the free days are not close yet or were already planned. |
+| `--profile NAME` | Only this profile (its `id`, or `user.name`). |
+| `--config PATH` | Use another profile file instead of `config.json`. Repeat it for several files. |
 
-Set `GEMINI_MODEL` (env) or `preferences.model` (config) to use another model. The default is `gemini-3.6-flash`.
+Without flags it sends only the profiles that are due, so it is safe to run as often as you like.
+
+### Profile options
+
+| Key | Meaning |
+| --- | --- |
+| `schedule.free_days` | Day names, e.g. `["Saturday", "Sunday"]` or `["Thursday", "Friday"]` |
+| `schedule.send_days_before` | How many days ahead the plan arrives. Default `2` |
+| `telegram.chat_id` | This person's chat. Empty: the `TELEGRAM_CHAT_ID` setting |
+| `user.timezone` | IANA name such as `Pacific/Auckland`. Empty: taken from the forecast location |
+| `notes` | Anything else the planner should know, in plain words |
+| `preferences.model` | Model to try first |
+| `preferences.fallback_models` | Models to try next, in order. Default `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-2.5-flash` |
+
+For a household, put the profiles in a list: `[ {...jorge...}, {...emma...} ]`. Each one keeps its own memory.
+To find a chat id, message your bot, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` and read `message.chat.id`.
 
 ### Option 2: run in the cloud with GitHub Actions
 
@@ -112,9 +141,12 @@ Set `GEMINI_MODEL` (env) or `preferences.model` (config) to use another model. T
    - `TELEGRAM_BOT_TOKEN`
    - `TELEGRAM_CHAT_ID`
    - `GEMINI_API_KEY`
-   - `CONFIG_JSON` (optional, recommended): the full contents of your `config.json`. Without it, the run uses `config.example.json`.
-3. Optional: add a repository **variable** `GEMINI_MODEL` to change the model.
-4. The planner runs every Thursday at 05:00 UTC. To run it now, open **Actions > AI Life Planner > Run workflow**.
+   - `CONFIG_JSON` (optional, recommended): the full contents of your `config.json`, one profile or a list. Without it, the run uses `config.example.json`.
+3. Optional: add a repository **variable** `GEMINI_MODEL` to change the first model tried.
+4. The workflow runs twice a day and sends each plan once, when it is due. Each run's page shows the plans it made.
+5. To try it, open **Actions > AI Life Planner > Run workflow**. `dry_run` is on by default: the plans appear on the run page and nothing is sent. Turn on `force` and off `dry_run` to send one now.
+
+GitHub switches off scheduled workflows in public repositories after 60 days without a commit. To avoid that, and GitHub's late scheduled runs, trigger the workflow from [cron-dispatch](https://github.com/jorgeafonsoblandez/cron-dispatch) instead.
 
 ## Development
 
@@ -124,7 +156,7 @@ ruff check . && ruff format --check .
 pytest
 ```
 
-The tests mock every network call, so they need no API keys. CI runs lint and tests on Python 3.12 and 3.13 for every push.
+The tests mock every network call, so they need no API keys. One test builds the real Gemini request schema offline, so a schema Gemini would reject fails CI instead of a scheduled run. CI runs lint and tests on Python 3.12 and 3.13 for every push.
 
 ## License
 

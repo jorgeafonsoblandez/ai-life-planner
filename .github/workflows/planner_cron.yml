@@ -1,20 +1,44 @@
 name: AI Life Planner
 
 on:
-  workflow_dispatch: {} # Gives you a manual 'Run' button in the Actions tab
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Show the plans on the run page; send nothing, save nothing
+        type: boolean
+        default: true
+      force:
+        description: Plan now even if not due or already sent
+        type: boolean
+        default: false
+      profile:
+        description: Only this profile (id or user name); empty for all
+        type: string
+        default: ""
   schedule:
-    # Runs automatically every Thursday at 05:00 UTC
-    - cron: '0 5 * * 4'
+    # Every day; each profile is planned once, from schedule.send_days_before days before its free days.
+    # Two times a day, off the hour: GitHub delays or drops scheduled runs at busy times, and memory.json
+    # makes the second run a no-op when the first one already sent.
+    - cron: "23 18 * * *" # 07:23 NZDT
+    - cron: "41 2 * * *" # 15:41 NZDT
+
+permissions:
+  contents: read
+
+concurrency:
+  group: planner # never two runs at once: they would both send and race on memory.json
+  cancel-in-progress: false
 
 jobs:
-  plan-my-weekend:
+  plan:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Cache Memory State
-        uses: actions/cache@v4
+      - name: Restore memory
+        uses: actions/cache/restore@v6
         with:
           path: memory.json
           key: planner-memory-${{ github.run_id }}
@@ -22,29 +46,45 @@ jobs:
             planner-memory-
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           cache: pip
 
-      - name: Load Private Config (Optional)
+      - name: Load private config (optional)
         env:
           CONFIG_JSON: ${{ secrets.CONFIG_JSON }}
         run: |
           if [ -n "$CONFIG_JSON" ]; then
-            echo "$CONFIG_JSON" > config.json
-            echo "Loaded private config from secrets."
+            printf '%s' "$CONFIG_JSON" > config.json
+            python -c "import json; d = json.load(open('config.json')); print(f'Loaded {len(d) if isinstance(d, list) else 1} profile(s) from CONFIG_JSON.')"
           else
-            echo "No CONFIG_JSON secret found. Will fallback to config.example.json."
+            echo "No CONFIG_JSON secret: using config.example.json."
           fi
 
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run Planner
+      - name: Run planner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }} # optional repository variable
-        run: python planner.py
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE: ${{ inputs.force }}
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          args=()
+          [ "$DRY_RUN" = "true" ] && args+=(--dry-run)
+          [ "$FORCE" = "true" ] && args+=(--force)
+          [ -n "$PROFILE" ] && args+=(--profile "$PROFILE")
+          python planner.py "${args[@]}"
+
+      # Saved even when a profile failed: the ones that were sent must not be sent again tomorrow.
+      - name: Save memory
+        if: always() && hashFiles('memory.json') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: memory.json
+          key: planner-memory-${{ github.run_id }}
